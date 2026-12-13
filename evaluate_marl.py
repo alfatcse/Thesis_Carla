@@ -1,0 +1,88 @@
+r"""
+evaluate_marl.py - Watch the trained cars race each other for a fixed time.
+
+Crashed cars are respawned automatically just behind the other car (--respawn behind),
+so the race keeps going for the whole duration and the cars stay together.
+Camera views (--camera):
+    chase  follows the leading car from behind (default)
+    bird   looks straight down on both cars (fixed north-up, smooth); zooms out when they
+           are apart, up to --max-height, then follows the leader. --rotate turns with the car.
+    track  fixed view of the whole track from high above
+
+Start CARLA with a window first:
+    .\CarlaUE4.exe -quality-level=Low -ResX=1280 -ResY=720 -windowed
+
+Then:
+    python evaluate_marl.py runs\marl_2cars\final_model.zip --seconds 180 --realtime --camera bird
+"""
+import argparse
+import time
+
+import numpy as np
+from stable_baselines3 import PPO
+
+from marl_racing_env import MultiCarRacing
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("model")
+    p.add_argument("--seconds", type=float, default=180.0, help="simulated race duration")
+    p.add_argument("--cars", type=int, default=2)
+    p.add_argument("--port", type=int, default=2000)
+    p.add_argument("--town", default="Town04")
+    p.add_argument("--spawn-index", type=int, default=0)
+    p.add_argument("--realtime", action="store_true", help="slow down to real time for watching")
+    p.add_argument("--camera", choices=["chase", "bird", "track"], default="chase")
+    p.add_argument("--height", type=float, default=60.0, help="minimum bird-view height in metres")
+    p.add_argument("--max-height", type=float, default=120.0, help="maximum bird-view height")
+    p.add_argument("--rotate", action="store_true", help="bird view turns with the leading car")
+    p.add_argument("--respawn", choices=["behind", "random"], default="behind",
+                   help="where a crashed car comes back: behind the other car, or anywhere")
+    args = p.parse_args()
+
+    race = MultiCarRacing(port=args.port, town=args.town, spawn_index=args.spawn_index,
+                          n_cars=args.cars, no_rendering=False, follow_camera=True, max_steps=10**9,
+                          camera=args.camera, bird_height=args.height, show_labels=True,
+                          bird_max_height=args.max_height, camera_rotate=args.rotate,
+                          respawn_mode=args.respawn)
+    model = PPO.load(args.model, device="cpu")
+    n_steps = int(args.seconds / 0.05)
+    total = {c: dict(distance=0.0, overtakes=0, crashes=0, car_contacts=0) for c in range(args.cars)}
+    try:
+        obs = race.reset_all()
+        dist_now = np.zeros(args.cars)
+        for step in range(1, n_steps + 1):
+            t0 = time.time()
+            actions, _ = model.predict(obs, deterministic=True)
+            obs, _, term, trunc, infos = race.step(actions)
+            for i, info in enumerate(infos):
+                dist_now[i] = info["distance"]
+                if term[i] or trunc[i]:
+                    total[i]["distance"] += info["distance"]
+                    total[i]["overtakes"] += info["overtakes"]
+                    total[i]["crashes"] += 1
+                    total[i]["car_contacts"] += info["reason"] == "collision_car"
+                    print(f"  t={step * 0.05:6.1f}s car {i} episode ended: {info['reason']} "
+                          f"after {info['distance']:.0f} m -> respawned ({args.respawn})")
+            if step % 200 == 0:   # every 10 simulated seconds
+                standing = " | ".join(
+                    f"car {i}: {total[i]['distance'] + dist_now[i]:7.0f} m, "
+                    f"{infos[i]['speed_kmh']:5.1f} km/h, overtakes {total[i]['overtakes'] + infos[i]['overtakes']}"
+                    for i in range(args.cars))
+                print(f"t={step * 0.05:6.1f}s  {standing}")
+            if args.realtime:
+                time.sleep(max(0.0, 0.05 - (time.time() - t0)))
+
+        print("\n===== Race result =====")
+        for i in range(args.cars):
+            d = total[i]["distance"] + dist_now[i]
+            print(f"car {i}: total distance {d:7.0f} m ({d / race.track.length_m:.2f} laps), "
+                  f"overtakes {total[i]['overtakes'] + infos[i]['overtakes']}, "
+                  f"episodes ended {total[i]['crashes']} (car contacts {total[i]['car_contacts']})")
+    finally:
+        race.close()
+
+
+if __name__ == "__main__":
+    main()
