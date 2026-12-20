@@ -52,6 +52,43 @@ class RaceTrack:
         self.yaws = np.radians([w.transform.rotation.yaw for w in self.waypoints])
         self.lane_widths = np.array([w.lane_width for w in self.waypoints])
 
+    @classmethod
+    def from_csv(cls, path, origin=(0.0, 0.0, 0.0), spacing=2.0, road_width=12.0):
+        """Closed race track from a centreline CSV (columns x_m,y_m, header allowed), e.g. the
+        RaceTrack level built by TrackGenerator. `origin` = TrackGenerator1 location in metres.
+        Used when the map has no OpenDRIVE roads (world.get_map() fails there)."""
+        pts = []
+        with open(path) as f:
+            for line in f:
+                cols = line.strip().split(",")
+                try:
+                    pts.append((float(cols[0]) + origin[0], float(cols[1]) + origin[1]))
+                except (ValueError, IndexError):
+                    continue
+        if len(pts) < 10:
+            raise ValueError(f"centreline CSV has too few points: {path}")
+        self = cls.__new__(cls)
+        self.spacing = spacing
+        self.waypoints = None
+        self.closed = True
+        self.z = float(origin[2])
+        self.points = np.array(pts, dtype=float)
+        nxt = np.roll(self.points, -1, axis=0)
+        prv = np.roll(self.points, 1, axis=0)
+        d = nxt - prv
+        self.yaws = np.arctan2(d[:, 1], d[:, 0])
+        self.lane_widths = np.full(len(self.points), road_width)
+        return self
+
+    def transform_at(self, idx, z_offset=0.0):
+        """carla.Transform on the centre line at index idx (works for map and CSV tracks)."""
+        if self.waypoints is not None:
+            tf = self.waypoints[idx].transform
+            return carla.Transform(tf.location + carla.Location(z=z_offset), tf.rotation)
+        x, y = self.points[idx]
+        return carla.Transform(carla.Location(x=float(x), y=float(y), z=self.z + 0.05 + z_offset),
+                               carla.Rotation(yaw=math.degrees(float(self.yaws[idx]))))
+
     @staticmethod
     def _straightest(current, candidates):
         yaw = current.transform.rotation.yaw

@@ -1,4 +1,6 @@
-﻿__pycache__/
+__pycache__/
 *.pyc
 .vscode/
 events.out.tfevents.*
+# training checkpoints are large; keep only final_model.zip and monitor.csv of each run
+runs/*/checkpoints/

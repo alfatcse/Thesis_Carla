@@ -7,6 +7,14 @@ Start CARLA first (other PowerShell window):
 Then:
     python train_marl.py --timesteps 1000000
     tensorboard --logdir runs
+
+On your own circuit (open the RaceTrack level in the editor and press Play first):
+    python train_marl.py --track-csv tracks\circuit_centerline.csv --cars 4 --run-name race_4cars
+
+With obstacles (curriculum: first learn the track, then add obstacles):
+    python train_marl.py --run-name marl_obs_stage1 --obstacle-obs --timesteps 1000000
+    python train_marl.py --run-name marl_obs_stage2 --obstacles 6 \
+        --resume runs\marl_obs_stage1\final_model.zip --timesteps 1000000
 """
 import argparse
 import os
@@ -16,6 +24,23 @@ from stable_baselines3.common.callbacks import CheckpointCallback
 from stable_baselines3.common.vec_env import VecMonitor
 
 from marl_racing_env import RacingVecEnv
+
+
+def expand_inputs(old_policy, new_policy, old_dim):
+    """Copy all weights; first-layer weight matrices get zero columns for the new inputs."""
+    import torch
+    new_sd = new_policy.state_dict()
+    for k, v in old_policy.state_dict().items():
+        tgt = new_sd[k]
+        if v.shape == tgt.shape:
+            new_sd[k] = v.clone()
+        elif v.dim() == 2 and v.shape[0] == tgt.shape[0] and v.shape[1] == old_dim:
+            w = torch.zeros_like(tgt)
+            w[:, :old_dim] = v
+            new_sd[k] = w
+        else:
+            raise SystemExit(f"cannot expand parameter {k}: {tuple(v.shape)} -> {tuple(tgt.shape)}")
+    new_policy.load_state_dict(new_sd)
 
 
 def main():
@@ -28,17 +53,57 @@ def main():
     p.add_argument("--run-name", default="marl_2cars")
     p.add_argument("--resume", default=None, help="path to a saved .zip model to continue training")
     p.add_argument("--render", action="store_true", help="show the simulation (slower)")
+    p.add_argument("--obstacles", type=int, default=0, help="number of obstacles on the track")
+    p.add_argument("--obstacle-obs", action="store_true",
+                   help="give the cars obstacle sensing even with 0 obstacles (stage 1 of the curriculum)")
+    p.add_argument("--track-csv", default=None,
+                   help="race on a custom track (e.g. tracks/circuit_centerline.csv in the RaceTrack level) "
+                        "instead of a CARLA town; start CARLA with that level first")
+    p.add_argument("--origin", type=float, nargs=3, default=[0.0, 0.0, 0.0], metavar=("X", "Y", "Z"),
+                   help="TrackGenerator1 location in metres (custom track only)")
+    p.add_argument("--max-lateral", type=float, default=None,
+                   help="metres from the centre line that count as off-track (default 6, custom track 7)")
+    p.add_argument("--shuffle-every", type=int, default=20,
+                   help="move the obstacles to a new random layout every N finished episodes")
     args = p.parse_args()
 
     log_dir = os.path.join("runs", args.run_name)
+    if os.path.exists(os.path.join(log_dir, "final_model.zip")) and not args.resume:
+        raise SystemExit(f"{log_dir} already holds a trained model. Use another --run-name "
+                         f"so it is not overwritten.")
     os.makedirs(log_dir, exist_ok=True)
     env = RacingVecEnv(port=args.port, town=args.town, spawn_index=args.spawn_index, n_cars=args.cars,
-                       no_rendering=not args.render, follow_camera=args.render)
+                       track_csv=args.track_csv, track_origin=tuple(args.origin),
+                       max_lateral=args.max_lateral or (7.0 if args.track_csv else 6.0),
+                       no_rendering=not args.render, follow_camera=args.render,
+                       n_obstacles=args.obstacles, obstacle_obs=args.obstacle_obs,
+                       obstacle_shuffle_every=args.shuffle_every)
     env = VecMonitor(env, os.path.join(log_dir, "monitor.csv"),
-                     info_keywords=("car", "distance", "laps", "overtakes", "overtaken", "reason"))
+                     info_keywords=("car", "distance", "laps", "overtakes", "overtaken",
+                                    "obstacle_hits", "obstacles_passed", "reason"))
     try:
         if args.resume:
-            model = PPO.load(args.resume, env=env, tensorboard_log="runs")
+            old = PPO.load(args.resume, device="cpu")
+            saved = old.observation_space.shape[0]
+            new_dim = env.observation_space.shape[0]
+            if saved == new_dim:
+                model = PPO.load(args.resume, env=env, tensorboard_log="runs")
+            elif saved < new_dim:
+                # e.g. a 30-value model (no obstacle sensing) continues with obstacles (39 values):
+                # same network, the new inputs start with zero weights, so it drives exactly as
+                # before at first and then learns to use the obstacle information.
+                print(f"Expanding {args.resume}: {saved} -> {new_dim} observation values "
+                      f"(new inputs start with zero weight)")
+                model = PPO("MlpPolicy", env, n_steps=old.n_steps, batch_size=old.batch_size,
+                            n_epochs=old.n_epochs, learning_rate=3e-4, gamma=old.gamma,
+                            gae_lambda=old.gae_lambda, clip_range=0.2, ent_coef=old.ent_coef,
+                            policy_kwargs=old.policy_kwargs, tensorboard_log="runs",
+                            device="cpu", verbose=1)
+                expand_inputs(old.policy, model.policy, saved)
+                model.num_timesteps = old.num_timesteps
+            else:
+                raise SystemExit(f"{args.resume} expects {saved} observation values, this environment "
+                                 f"gives {new_dim}. Add --obstacle-obs to match the saved model.")
         else:
             model = PPO(
                 "MlpPolicy", env,

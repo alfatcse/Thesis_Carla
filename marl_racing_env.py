@@ -13,6 +13,8 @@ Observation per car (float32, 6 + 2*N_LOOKAHEAD + 4 = 30):
         relative x, y in the car frame / 50 m
         relative speed (opp - ego) / 30
         track gap / 50 m  (positive = opponent ahead), clipped
+    [obstacles] only with obstacle_obs=True (+9 -> 39 values):
+        nearest 3 obstacles ahead (within 60 m): x, y in the car frame / 50 m, present flag
 
 Action per car: same as the single-agent env (steer, throttle_brake).
 
@@ -22,6 +24,11 @@ Reward per car per step:
     + OVERTAKE_BONUS when overtaking, - OVERTAKE_BONUS when being overtaken
     car-to-car contact: -CAR_CONTACT_PENALTY (episode ends for that car)
     wall / object collision: -50, off track / wrong way: -20, stuck: -10
+    obstacle hit: -OBSTACLE_PENALTY (episode ends), obstacle passed cleanly: +OBSTACLE_PASS_BONUS
+
+Obstacles (cones, barriers, boxes) are placed on the track by obstacles.py and are moved to a
+new random layout every `obstacle_shuffle_every` finished episodes. Traffic lights are switched
+to green and frozen, so they never stop the cars.
 
 When one car's episode ends it is respawned on its own (away from the others);
 the race continues for the other car(s).
@@ -35,6 +42,7 @@ from stable_baselines3.common.vec_env.base_vec_env import VecEnv
 import carla
 from carla_racing_env import (LOOKAHEAD_OFFSETS, STUCK_GRACE_STEPS, STUCK_LIMIT_STEPS,
                               map_throttle_brake)
+from obstacles import ObstacleManager
 from track import RaceTrack
 
 OVERTAKE_BONUS = 5.0
@@ -43,7 +51,13 @@ SIDE_DEADZONE_M = 1.0         # |gap| below this counts as 'side by side' (no ch
 CAR_CONTACT_PENALTY = 20.0
 WALL_PENALTY = 50.0
 RESPAWN_MIN_GAP_M = 30.0
-CAR_COLORS = ["255,0,0", "0,90,255", "0,200,0", "255,200,0"]
+RESPAWN_CLEAR_M = 12.0       # 'behind' respawn: at least this far (along the track) from every car
+CAR_COLORS = ["255,0,0", "0,90,255", "0,200,0", "255,200,0", "255,255,255", "160,0,200"]
+OBSTACLE_PENALTY = 30.0
+OBSTACLE_PASS_BONUS = 1.0
+OBSTACLE_SLOTS = 3            # obstacles ahead each car can 'see'
+OBSTACLE_RANGE_M = 60.0       # how far ahead it can see them
+OBSTACLE_RESPAWN_CLEARANCE_M = 20.0
 
 
 class _Car:
@@ -66,6 +80,10 @@ class _Car:
         self.side = 0          # +1 opponent ahead, -1 opponent behind, 0 unknown
         self.hit_car = False
         self.hit_world = False
+        self.hit_obstacle = False
+        self.obstacle_hits = 0
+        self.obstacles_passed = 0
+        self.obstacle_gaps = {}  # obstacle -> last track gap (for 'passed' detection)
         self.ep_return = 0.0
 
 
@@ -77,8 +95,12 @@ class MultiCarRacing:
                  start_gap_wp=6, vehicle_filter="vehicle.tesla.model3", follow_camera=False,
                  timeout=30.0, seed=None, camera="chase", bird_height=60.0, show_labels=False,
                  bird_max_height=120.0, camera_rotate=False, camera_smoothing=0.12,
-                 respawn_mode="random"):
+                 respawn_mode="random", n_obstacles=0, obstacle_obs=False,
+                 obstacle_shuffle_every=20, freeze_traffic_lights=True,
+                 track_csv=None, track_origin=(0.0, 0.0, 0.0)):
         self.n = n_cars
+        # a label is redrawn every step; -1 = CARLA default (one frame), so no old copies trail behind
+        self.label_life = -1.0
         self.max_steps = max_steps
         self.max_lateral = max_lateral
         self.start_gap_wp = start_gap_wp
@@ -96,7 +118,9 @@ class MultiCarRacing:
         self.client = carla.Client(host, port)
         self.client.set_timeout(timeout)
         self.world = self.client.get_world()
-        if not self.world.get_map().name.endswith(town):
+        # A custom track (RaceTrack level from TrackGenerator) has no OpenDRIVE file, so
+        # world.get_map() would fail: use the world that is already running and the CSV centreline.
+        if track_csv is None and not self.world.get_map().name.endswith(town):
             self.world = self.client.load_world(town)
         self._original_settings = self.world.get_settings()
         settings = self.world.get_settings()
@@ -105,21 +129,47 @@ class MultiCarRacing:
         settings.no_rendering_mode = no_rendering
         self.world.apply_settings(settings)
 
-        self.map = self.world.get_map()
-        self.track = RaceTrack(self.map, self.map.get_spawn_points()[spawn_index].location)
+        if freeze_traffic_lights:
+            self._freeze_traffic_lights()
+
+        if track_csv is not None:
+            self.map = None
+            self.track = RaceTrack.from_csv(track_csv, origin=track_origin)
+        else:
+            self.map = self.world.get_map()
+            self.track = RaceTrack(self.map, self.map.get_spawn_points()[spawn_index].location)
         print(f"[marl] track: {len(self.track)} waypoints, {self.track.length_m:.0f} m, "
               f"closed loop: {self.track.closed}, cars: {self.n}")
+
+        # obstacles (the observation gets the obstacle part if obstacle_obs, even with 0 obstacles,
+        # so a model trained without obstacles can continue training with them)
+        self.obstacle_obs = obstacle_obs or n_obstacles > 0
+        self.obstacle_shuffle_every = max(1, obstacle_shuffle_every)
+        self._episodes_since_shuffle = 0
+        self.obstacles = ObstacleManager(self.world, self.track, n_obstacles, self.rng)
 
         lib = self.world.get_blueprint_library()
         self.vehicle_bp = lib.filter(vehicle_filter)[0]
         self.collision_bp = lib.find("sensor.other.collision")
         self.cars = [_Car(i) for i in range(self.n)]
-        self.obs_dim = 6 + 2 * len(LOOKAHEAD_OFFSETS) + 4
+        self.obs_dim = 6 + 2 * len(LOOKAHEAD_OFFSETS) + 4 + (3 * OBSTACLE_SLOTS if self.obstacle_obs else 0)
+
+    def _freeze_traffic_lights(self):
+        """All traffic lights green and frozen: a race track has no signals."""
+        lights = self.world.get_actors().filter("traffic.traffic_light*")
+        for tl in lights:
+            try:
+                tl.set_state(carla.TrafficLightState.Green)
+                tl.set_green_time(1e6)
+                tl.freeze(True)
+            except Exception:
+                pass
+        if len(lights):
+            print(f"[marl] {len(lights)} traffic lights set to green and frozen")
 
     # ------------------------------------------------------------------ spawning
     def _start_transform(self, idx):
-        tf = self.track.waypoints[idx].transform
-        return carla.Transform(tf.location + carla.Location(z=0.5), tf.rotation)
+        return self.track.transform_at(idx, z_offset=0.5)
 
     def _spawn(self, car, idx):
         for k in range(10):
@@ -140,8 +190,13 @@ class MultiCarRacing:
 
     def _on_collision(self, car, event):
         other = getattr(event.other_actor, "type_id", "")
+        imp = event.normal_impulse
+        if not other.startswith("vehicle.") and abs(imp.z) > 2.0 * math.hypot(imp.x, imp.y):
+            return     # mostly vertical push = touching the road/kerb surface, not a crash
         if other.startswith("vehicle."):
             car.hit_car = True
+        elif self.obstacles.is_obstacle_actor(event.other_actor):
+            car.hit_obstacle = True
         else:
             car.hit_world = True
 
@@ -157,8 +212,17 @@ class MultiCarRacing:
         upper = len(self.track) if self.track.closed else max(1, len(self.track) - 100)
         for _ in range(50):
             idx = int(self.rng.integers(0, upper))
-            if all(abs(self.track.progress_delta(idx, o)) >= RESPAWN_MIN_GAP_M for o in others):
+            if all(abs(self.track.progress_delta(idx, o)) >= RESPAWN_MIN_GAP_M for o in others) \
+                    and not self.obstacles.near(idx, OBSTACLE_RESPAWN_CLEARANCE_M):
                 return idx
+        return idx
+
+    def _clear_of_obstacles(self, idx):
+        """Move a start index backwards until no obstacle is close to it."""
+        for _ in range(40):
+            if not self.obstacles.near(idx, OBSTACLE_RESPAWN_CLEARANCE_M):
+                return idx
+            idx = self.track._index(idx - 3)
         return idx
 
     def reset_all(self):
@@ -175,13 +239,15 @@ class MultiCarRacing:
                 self._teleport(car, idx)
             car.reset_stats()
             car.idx = idx
+        self.obstacles.shuffle([c.idx for c in self.cars])
+        self._episodes_since_shuffle = 0
         for _ in range(10):
             for c in self.cars:
                 c.vehicle.apply_control(carla.VehicleControl(brake=1.0))
             self.world.tick()
         for c in self.cars:
             c.vehicle.apply_control(carla.VehicleControl(brake=0.0))
-            c.hit_car = c.hit_world = False
+            c.hit_car = c.hit_world = c.hit_obstacle = False
         states = [self._state(c) for c in self.cars]
         for c, (xy, _, _) in zip(self.cars, states):
             c.idx = self.track.nearest_index(xy, c.idx)
@@ -194,13 +260,25 @@ class MultiCarRacing:
         target = max(others, key=lambda c: c.distance)
         back = int(self.rng.integers(8, 14))
         idx = target.idx - back
-        if not self.track.closed:
-            idx = max(0, idx)
-        return self.track._index(idx)
+        # With more than 2 cars several crashed cars would land on the same spot, overlap and
+        # crash again at once (a pile-up loop). Move further back until the spot is free.
+        for _ in range(100):
+            j = self.track._index(max(0, idx) if not self.track.closed else idx)
+            if all(abs(self.track.progress_delta(j, o.idx)) >= RESPAWN_CLEAR_M for o in others):
+                return j
+            idx -= 4
+        return self._free_index(car)
 
     def respawn(self, car):
+        self._episodes_since_shuffle += 1
+        if self._episodes_since_shuffle >= self.obstacle_shuffle_every:
+            self.obstacles.shuffle([c.idx for c in self.cars if c is not car])
+            self._episodes_since_shuffle = 0
+            for c in self.cars:           # obstacles moved: forget the old 'just ahead' gaps
+                c.obstacle_gaps = {}
         idx = self._behind_index(car) if self.respawn_mode == "behind" and self.n > 1 \
             else self._free_index(car)
+        idx = self._clear_of_obstacles(idx)
         self._teleport(car, idx)
         car.reset_stats()
         car.idx = idx
@@ -250,8 +328,11 @@ class MultiCarRacing:
             c, s = math.cos(yaw), math.sin(yaw)
             opp_feat = [(d[0] * c + d[1] * s) / 50.0, (-d[0] * s + d[1] * c) / 50.0,
                         (ospeed - speed) / 30.0, float(np.clip(gap / 50.0, -2.0, 2.0))]
-        obs = np.concatenate([[speed / 30.0, lat / self.max_lateral, math.sin(head), math.cos(head)],
-                              car.prev_action, look.ravel(), opp_feat]).astype(np.float32)
+        parts = [[speed / 30.0, lat / self.max_lateral, math.sin(head), math.cos(head)],
+                 car.prev_action, look.ravel(), opp_feat]
+        if self.obstacle_obs:
+            parts.append(self.obstacles.features(xy, yaw, car.idx, OBSTACLE_SLOTS, OBSTACLE_RANGE_M))
+        obs = np.concatenate(parts).astype(np.float32)
         return np.clip(obs, -10.0, 10.0)
 
     # ------------------------------------------------------------------ stepping
@@ -288,6 +369,7 @@ class MultiCarRacing:
             head = self.track.heading_error(yaw, car.idx)
             lat_head.append((lat, head, speed))
             rewards[car.cid] = progress - 0.05 * abs(lat) - 0.1 * steer_change
+            rewards[car.cid] += OBSTACLE_PASS_BONUS * self._count_passed(car)
 
         # 2) overtakes, collisions, termination
         for car in self.cars:
@@ -305,7 +387,11 @@ class MultiCarRacing:
                 car.side = side
 
             reason = ""
-            if car.hit_world:
+            if car.hit_obstacle:
+                rewards[car.cid] -= OBSTACLE_PENALTY
+                car.obstacle_hits += 1
+                reason = "collision_obstacle"
+            elif car.hit_world:
                 rewards[car.cid] -= WALL_PENALTY
                 reason = "collision_wall"
             elif car.hit_car:
@@ -330,7 +416,9 @@ class MultiCarRacing:
             car.ep_return += float(rewards[car.cid])
             infos[car.cid] = {"car": car.cid, "distance": car.distance,
                               "laps": car.distance / self.track.length_m, "speed_kmh": speed * 3.6,
-                              "overtakes": car.overtakes, "overtaken": car.overtaken, "reason": reason}
+                              "overtakes": car.overtakes, "overtaken": car.overtaken,
+                              "obstacle_hits": car.obstacle_hits, "obstacles_passed": car.obstacles_passed,
+                              "reason": reason}
 
         obs = np.stack([self._obs(c, states) for c in self.cars])
 
@@ -341,11 +429,28 @@ class MultiCarRacing:
                 infos[car.cid]["TimeLimit.truncated"] = bool(truncated[car.cid] and not terminated[car.cid])
                 states[car.cid] = self.respawn(car)
         for car in self.cars:
-            car.hit_car = car.hit_world = False
+            car.hit_car = car.hit_world = car.hit_obstacle = False
         if (terminated | truncated).any():
             self._refresh_sides()
             obs = np.stack([self._obs(c, states) for c in self.cars])
         return obs, rewards, terminated, truncated, infos
+
+    def _count_passed(self, car):
+        """Obstacles this car went past since the last step without hitting them."""
+        passed = 0
+        gaps = {}
+        for o, gap in self.obstacles.ahead(car.idx, k=OBSTACLE_SLOTS, max_dist_m=OBSTACLE_RANGE_M):
+            gaps[o] = gap
+        for o, old_gap in car.obstacle_gaps.items():
+            if o in gaps or not o.active:
+                continue
+            new_gap = self.track.progress_delta(car.idx, o.idx)
+            # it was just ahead and is now just behind, and the car did not crash into it
+            if old_gap < 10.0 and -15.0 < new_gap <= 0.0 and not car.hit_obstacle:
+                passed += 1
+        car.obstacles_passed += passed
+        car.obstacle_gaps = gaps
+        return passed
 
     def leader(self):
         return max(self.cars, key=lambda c: c.distance)
@@ -397,12 +502,13 @@ class MultiCarRacing:
                 r, g, b = (int(v) for v in CAR_COLORS[c.cid % len(CAR_COLORS)].split(","))
                 loc = c.vehicle.get_transform().location + carla.Location(z=4.0)
                 self.world.debug.draw_string(loc, f"CAR {c.cid}", draw_shadow=True,
-                                             color=carla.Color(r, g, b), life_time=0.12)
+                                             color=carla.Color(r, g, b), life_time=self.label_life)
         except Exception:
             pass
 
     def close(self):
         try:
+            self.obstacles.destroy()
             for c in self.cars:
                 if c.sensor is not None:
                     c.sensor.stop()
