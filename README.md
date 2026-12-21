@@ -120,3 +120,15 @@ the network is copied and the 9 new inputs start with zero weight, so it first d
 python train_marl.py --track-csv tracks\circuit_centerline.csv --cars 4 --obstacles 8 --run-name race_4cars_obs --resume runs\race_4cars\final_model.zip --timesteps 1000000
 python evaluate_marl.py runs\race_4cars_obs\final_model.zip --track-csv tracks\circuit_centerline.csv --cars 4 --obstacles 8 --camera bird --height 150 --max-height 300 --realtime
 ```
+
+### Car characters (different cars, speeds, power, grip, mass)
+`--characters random` gives every car a different character, re-drawn each episode: top speed
+22-37 m/s, engine power x0.8-1.3, tyre grip x0.8-1.25, mass x0.85-1.35, plus a different car model
+per grid slot. The policy sees its own car's character (4 extra observation values) so one shared
+network learns to drive all of them. Faster cars meet slower ones, which creates overtaking.
+Evaluation uses the named characters from `car_profiles.py` (`--characters fixed`):
+car 0 Rocket, 1 Grip, 2 Balanced, 3 Heavy, 4 Sprinter, 5 Cruiser.
+```powershell
+python train_marl.py --track-csv tracks\circuit_centerline.csv --cars 6 --obstacles 8 --characters random --run-name race_6cars_char --resume runs\race_6cars_obs\final_model.zip --timesteps 2000000
+python evaluate_marl.py runs\race_6cars_char\final_model.zip --track-csv tracks\circuit_centerline.csv --cars 6 --obstacles 8 --camera bird --height 35 --max-height 50 --realtime
+```

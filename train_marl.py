@@ -26,9 +26,12 @@ from stable_baselines3.common.vec_env import VecMonitor
 from marl_racing_env import RacingVecEnv
 
 
-def expand_inputs(old_policy, new_policy, old_dim):
-    """Copy all weights; first-layer weight matrices get zero columns for the new inputs."""
+def expand_inputs(old_policy, new_policy, old_dim, new_dim):
+    """Copy all weights; first-layer weight matrices get zero columns for the new inputs.
+    Each observation part (base / obstacles / character) is copied to its new position."""
     import torch
+    from marl_racing_env import obs_layout, obs_flags
+    old_lay, new_lay = obs_layout(*obs_flags(old_dim)), obs_layout(*obs_flags(new_dim))
     new_sd = new_policy.state_dict()
     for k, v in old_policy.state_dict().items():
         tgt = new_sd[k]
@@ -36,7 +39,11 @@ def expand_inputs(old_policy, new_policy, old_dim):
             new_sd[k] = v.clone()
         elif v.dim() == 2 and v.shape[0] == tgt.shape[0] and v.shape[1] == old_dim:
             w = torch.zeros_like(tgt)
-            w[:, :old_dim] = v
+            for name, (s_old, n) in old_lay.items():
+                if name not in new_lay:
+                    raise SystemExit(f"the new run has no '{name}' inputs; add the matching option")
+                s_new = new_lay[name][0]
+                w[:, s_new:s_new + n] = v[:, s_old:s_old + n]
             new_sd[k] = w
         else:
             raise SystemExit(f"cannot expand parameter {k}: {tuple(v.shape)} -> {tuple(tgt.shape)}")
@@ -63,6 +70,9 @@ def main():
                    help="TrackGenerator1 location in metres (custom track only)")
     p.add_argument("--max-lateral", type=float, default=None,
                    help="metres from the centre line that count as off-track (default 6, custom track 7)")
+    p.add_argument("--characters", choices=["off", "fixed", "random"], default="off",
+                   help="different cars: 'random' = new top speed/power/grip/mass every episode "
+                        "(recommended for training), 'fixed' = car i always the same character")
     p.add_argument("--shuffle-every", type=int, default=20,
                    help="move the obstacles to a new random layout every N finished episodes")
     args = p.parse_args()
@@ -77,10 +87,11 @@ def main():
                        max_lateral=args.max_lateral or (7.0 if args.track_csv else 6.0),
                        no_rendering=not args.render, follow_camera=args.render,
                        n_obstacles=args.obstacles, obstacle_obs=args.obstacle_obs,
-                       obstacle_shuffle_every=args.shuffle_every)
+                       obstacle_shuffle_every=args.shuffle_every, characters=args.characters)
     env = VecMonitor(env, os.path.join(log_dir, "monitor.csv"),
                      info_keywords=("car", "distance", "laps", "overtakes", "overtaken",
-                                    "obstacle_hits", "obstacles_passed", "reason"))
+                                    "obstacle_hits", "obstacles_passed", "character",
+                                    "top_speed_kmh", "reason"))
     try:
         if args.resume:
             old = PPO.load(args.resume, device="cpu")
@@ -99,11 +110,12 @@ def main():
                             gae_lambda=old.gae_lambda, clip_range=0.2, ent_coef=old.ent_coef,
                             policy_kwargs=old.policy_kwargs, tensorboard_log="runs",
                             device="cpu", verbose=1)
-                expand_inputs(old.policy, model.policy, saved)
+                expand_inputs(old.policy, model.policy, saved, new_dim)
                 model.num_timesteps = old.num_timesteps
             else:
                 raise SystemExit(f"{args.resume} expects {saved} observation values, this environment "
-                                 f"gives {new_dim}. Add --obstacle-obs to match the saved model.")
+                                 f"gives {new_dim}. Add --obstacles/--obstacle-obs or --characters "
+                                 f"to match the saved model.")
         else:
             model = PPO(
                 "MlpPolicy", env,

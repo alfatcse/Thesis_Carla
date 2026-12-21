@@ -26,7 +26,7 @@ import time
 import numpy as np
 from stable_baselines3 import PPO
 
-from marl_racing_env import MultiCarRacing
+from marl_racing_env import MultiCarRacing, obs_flags
 
 
 def main():
@@ -54,13 +54,16 @@ def main():
                    help="metres from the centre line that count as off-track (default 6, custom track 7)")
     p.add_argument("--label-life", type=float, default=-1.0,
                    help="seconds a CAR label stays visible (-1 = one frame; try 0.03 if labels flicker)")
+    p.add_argument("--characters", choices=["fixed", "random"], default="fixed",
+                   help="for models trained with characters: 'fixed' = car 0 Rocket, car 1 Grip, ... "
+                        "(see car_profiles.py), 'random' = new random car after every crash")
     p.add_argument("--shuffle-every", type=int, default=10**9,
                    help="new obstacle layout every N crashes (default: keep one layout)")
     args = p.parse_args()
 
     model = PPO.load(args.model, device="cpu")
     n_obs = model.observation_space.shape[0]
-    obstacle_obs = n_obs > 30          # 39 values = model was trained with obstacle sensing
+    obstacle_obs, char_obs = obs_flags(n_obs)   # what the model was trained to see
     if args.obstacles > 0 and not obstacle_obs:
         print("WARNING: this model was trained without obstacle sensing; it cannot see the obstacles.")
 
@@ -71,7 +74,8 @@ def main():
                           camera=args.camera, bird_height=args.height, show_labels=True,
                           bird_max_height=args.max_height, camera_rotate=args.rotate,
                           respawn_mode=args.respawn, n_obstacles=args.obstacles if obstacle_obs else 0,
-                          obstacle_obs=obstacle_obs, obstacle_shuffle_every=args.shuffle_every)
+                          obstacle_obs=obstacle_obs, obstacle_shuffle_every=args.shuffle_every,
+                          characters=args.characters if char_obs else "off")
     race.label_life = args.label_life
     if args.obstacles > 0 and not obstacle_obs:
         print("         obstacles were not placed; train a model with --obstacle-obs / --obstacles first.")
@@ -108,6 +112,8 @@ def main():
         print("\n===== Race result =====")
         for i in range(args.cars):
             d = total[i]["distance"] + dist_now[i]
+            if char_obs:
+                print(f"car {i}: {race.cars[i].profile.describe()}")
             print(f"car {i}: total distance {d:7.0f} m ({d / race.track.length_m:.2f} laps), "
                   f"overtakes {total[i]['overtakes'] + infos[i]['overtakes']}, "
                   f"episodes ended {total[i]['crashes']} (car contacts {total[i]['car_contacts']}), "

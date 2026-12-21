@@ -43,6 +43,7 @@ import carla
 from carla_racing_env import (LOOKAHEAD_OFFSETS, STUCK_GRACE_STEPS, STUCK_LIMIT_STEPS,
                               map_throttle_brake)
 from obstacles import ObstacleManager
+import car_profiles as cp
 from track import RaceTrack
 
 OVERTAKE_BONUS = 5.0
@@ -58,6 +59,30 @@ OBSTACLE_PASS_BONUS = 1.0
 OBSTACLE_SLOTS = 3            # obstacles ahead each car can 'see'
 OBSTACLE_RANGE_M = 60.0       # how far ahead it can see them
 OBSTACLE_RESPAWN_CLEARANCE_M = 20.0
+BASE_OBS = 30                 # ego + track + nearest opponent
+
+
+def obs_layout(obstacle_obs, char_obs):
+    """Observation segments in order: {name: (start, length)}."""
+    segs = [("base", BASE_OBS)]
+    if obstacle_obs:
+        segs.append(("obstacles", 3 * OBSTACLE_SLOTS))
+    if char_obs:
+        segs.append(("character", cp.CHAR_FEATURES))
+    out, start = {}, 0
+    for name, n in segs:
+        out[name] = (start, n)
+        start += n
+    return out
+
+
+def obs_flags(dim):
+    """(obstacle_obs, char_obs) of a model from its observation size (30/39/34/43)."""
+    for o in (False, True):
+        for c in (False, True):
+            if sum(n for _, n in obs_layout(o, c).values()) == dim:
+                return o, c
+    raise ValueError(f"unknown observation size {dim}")
 
 
 class _Car:
@@ -67,6 +92,8 @@ class _Car:
         self.cid = cid
         self.vehicle = None
         self.sensor = None
+        self.profile = cp.profile_for(cid)
+        self.base_physics = None
         self.reset_stats()
 
     def reset_stats(self):
@@ -97,8 +124,11 @@ class MultiCarRacing:
                  bird_max_height=120.0, camera_rotate=False, camera_smoothing=0.12,
                  respawn_mode="random", n_obstacles=0, obstacle_obs=False,
                  obstacle_shuffle_every=20, freeze_traffic_lights=True,
-                 track_csv=None, track_origin=(0.0, 0.0, 0.0)):
+                 track_csv=None, track_origin=(0.0, 0.0, 0.0), characters="off"):
         self.n = n_cars
+        if characters not in ("off", "fixed", "random"):
+            raise ValueError("characters must be off, fixed or random")
+        self.characters = characters
         # a label is redrawn every step; -1 = CARLA default (one frame), so no old copies trail behind
         self.label_life = -1.0
         self.max_steps = max_steps
@@ -149,10 +179,17 @@ class MultiCarRacing:
         self.obstacles = ObstacleManager(self.world, self.track, n_obstacles, self.rng)
 
         lib = self.world.get_blueprint_library()
+        self._lib = lib
         self.vehicle_bp = lib.filter(vehicle_filter)[0]
         self.collision_bp = lib.find("sensor.other.collision")
         self.cars = [_Car(i) for i in range(self.n)]
-        self.obs_dim = 6 + 2 * len(LOOKAHEAD_OFFSETS) + 4 + (3 * OBSTACLE_SLOTS if self.obstacle_obs else 0)
+        self.char_obs = characters != "off"
+        self.layout = obs_layout(self.obstacle_obs, self.char_obs)
+        self.obs_dim = sum(n for _, n in self.layout.values())
+        if self.char_obs:
+            for c in self.cars:
+                print(f"[marl] car {c.cid}: {c.profile.describe()}"
+                      + ("  (physics randomised every episode)" if characters == "random" else ""))
 
     def _freeze_traffic_lights(self):
         """All traffic lights green and frozen: a race track has no signals."""
@@ -171,19 +208,46 @@ class MultiCarRacing:
     def _start_transform(self, idx):
         return self.track.transform_at(idx, z_offset=0.5)
 
+    def _car_blueprint(self, car):
+        if self.characters != "off":
+            found = self._lib.filter(car.profile.blueprint)
+            if found:
+                return found[0]
+            print(f"[marl] {car.profile.blueprint} not in this CARLA, car {car.cid} uses "
+                  f"{self.vehicle_bp.id} with the {car.profile.name} physics")
+        return self.vehicle_bp
+
+    def _apply_character(self, car, new_random=False):
+        """Apply the car's character (new random one in 'random' mode) to its physics."""
+        if self.characters == "off" or car.vehicle is None:
+            return
+        if new_random and self.characters == "random":
+            car.profile = cp.random_profile(self.rng, car.cid)
+        try:
+            if car.base_physics is None:
+                car.base_physics = cp.base_physics(car.vehicle)
+            cp.apply_physics(car.vehicle, car.base_physics, car.profile)
+        except Exception as e:        # physics API differs: keep the top-speed limiter only
+            if not getattr(self, "_physics_warned", False):
+                print(f"[marl] could not change car physics ({e}); only the top speed differs")
+                self._physics_warned = True
+
     def _spawn(self, car, idx):
+        bp = self._car_blueprint(car)
         for k in range(10):
             j = self.track._index(idx + 3 * k)
             try:
-                self.vehicle_bp.set_attribute("color", CAR_COLORS[car.cid % len(CAR_COLORS)])
-                self.vehicle_bp.set_attribute("role_name", f"racer_{car.cid}")
+                bp.set_attribute("color", CAR_COLORS[car.cid % len(CAR_COLORS)])
+                bp.set_attribute("role_name", f"racer_{car.cid}")
             except Exception:
                 pass
-            car.vehicle = self.world.try_spawn_actor(self.vehicle_bp, self._start_transform(j))
+            car.vehicle = self.world.try_spawn_actor(bp, self._start_transform(j))
             if car.vehicle is not None:
                 break
         if car.vehicle is None:
             raise RuntimeError(f"Could not spawn car {car.cid}")
+        car.base_physics = None
+        self._apply_character(car)
         car.sensor = self.world.spawn_actor(self.collision_bp, carla.Transform(), attach_to=car.vehicle)
         car.sensor.listen(lambda ev, c=car: self._on_collision(c, ev))
         return j
@@ -235,8 +299,11 @@ class MultiCarRacing:
             idx = self.track._index(start + slot * self.start_gap_wp)
             if car.vehicle is None:
                 idx = self._spawn(car, idx)
+                if self.characters == "random":
+                    self._apply_character(car, new_random=True)
             else:
                 self._teleport(car, idx)
+                self._apply_character(car, new_random=True)
             car.reset_stats()
             car.idx = idx
         self.obstacles.shuffle([c.idx for c in self.cars])
@@ -280,6 +347,7 @@ class MultiCarRacing:
             else self._free_index(car)
         idx = self._clear_of_obstacles(idx)
         self._teleport(car, idx)
+        self._apply_character(car, new_random=True)
         car.reset_stats()
         car.idx = idx
         tf = self._start_transform(idx)
@@ -332,6 +400,8 @@ class MultiCarRacing:
                  car.prev_action, look.ravel(), opp_feat]
         if self.obstacle_obs:
             parts.append(self.obstacles.features(xy, yaw, car.idx, OBSTACLE_SLOTS, OBSTACLE_RANGE_M))
+        if self.char_obs:
+            parts.append(car.profile.features())
         obs = np.concatenate(parts).astype(np.float32)
         return np.clip(obs, -10.0, 10.0)
 
@@ -341,8 +411,11 @@ class MultiCarRacing:
         Cars whose episode ended are respawned; their returned obs is the post-respawn obs and
         the final obs is in infos[i]['terminal_observation']."""
         actions = np.clip(np.asarray(actions, dtype=np.float32), -1.0, 1.0)
+        speeds = [self._state(c)[2] for c in self.cars] if self.characters != "off" else None
         for car, a in zip(self.cars, actions):
             throttle, brake = map_throttle_brake(float(a[1]))
+            if speeds is not None:
+                throttle = cp.limit_throttle(throttle, speeds[car.cid], car.profile)
             car.vehicle.apply_control(carla.VehicleControl(throttle=throttle, brake=brake,
                                                            steer=float(a[0])))
         self.world.tick()
@@ -418,6 +491,8 @@ class MultiCarRacing:
                               "laps": car.distance / self.track.length_m, "speed_kmh": speed * 3.6,
                               "overtakes": car.overtakes, "overtaken": car.overtaken,
                               "obstacle_hits": car.obstacle_hits, "obstacles_passed": car.obstacles_passed,
+                              "character": car.profile.name if self.char_obs else "",
+                              "top_speed_kmh": car.profile.top_speed * 3.6 if self.char_obs else 0.0,
                               "reason": reason}
 
         obs = np.stack([self._obs(c, states) for c in self.cars])
@@ -501,7 +576,8 @@ class MultiCarRacing:
             for c in self.cars:
                 r, g, b = (int(v) for v in CAR_COLORS[c.cid % len(CAR_COLORS)].split(","))
                 loc = c.vehicle.get_transform().location + carla.Location(z=4.0)
-                self.world.debug.draw_string(loc, f"CAR {c.cid}", draw_shadow=True,
+                text = f"CAR {c.cid} {c.profile.name}" if self.char_obs else f"CAR {c.cid}"
+                self.world.debug.draw_string(loc, text, draw_shadow=True,
                                              color=carla.Color(r, g, b), life_time=self.label_life)
         except Exception:
             pass
