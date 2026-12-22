@@ -20,9 +20,10 @@ Action per car: same as the single-agent env (steer, throttle_brake).
 
 Reward per car per step:
     + progress along the track (m)
-    - 0.05*|lateral| - 0.1*|steering change|
-    + OVERTAKE_BONUS when overtaking, - OVERTAKE_BONUS when being overtaken
-    car-to-car contact: -CAR_CONTACT_PENALTY (episode ends for that car)
+    - 0.05*(|lateral| - 4 m, only beyond 4 m) - 0.1*|steering change|
+    + OVERTAKE_BONUS (15) when overtaking, - OVERTAKEN_PENALTY (5) when being overtaken
+    car-to-car contact: the car behind is at fault: -CAR_CONTACT_PENALTY (episode ends);
+                        the car hit from behind: -FRONT_CONTACT_PENALTY (keeps racing)
     wall / object collision: -50, off track / wrong way: -20, stuck: -10
     obstacle hit: -OBSTACLE_PENALTY (episode ends), obstacle passed cleanly: +OBSTACLE_PASS_BONUS
 
@@ -46,13 +47,17 @@ from obstacles import ObstacleManager
 import car_profiles as cp
 from track import RaceTrack
 
-OVERTAKE_BONUS = 5.0
+OVERTAKE_BONUS = 15.0          # passing a car (was 5: too small to be worth the risk)
+OVERTAKEN_PENALTY = 5.0        # being passed
+LATERAL_FREE_M = 4.0           # no centre-line penalty within this distance (room to pass)
+FRONT_CONTACT_PENALTY = 2.0    # car hit from behind: small penalty, keeps racing
 OVERTAKE_WINDOW_M = 30.0      # gap must stay within this range for a pass to count
 SIDE_DEADZONE_M = 1.0         # |gap| below this counts as 'side by side' (no change of order)
 CAR_CONTACT_PENALTY = 20.0
 WALL_PENALTY = 50.0
 RESPAWN_MIN_GAP_M = 30.0
-RESPAWN_CLEAR_M = 12.0       # 'behind' respawn: at least this far (along the track) from every car
+CRASH_COOLDOWN_STEPS = 40     # respawn 'none': 2 s after a crash in which the car recovers by itself
+RESPAWN_CLEAR_M = 30.0       # 'behind' respawn: at least this far (along the track) from every car
 CAR_COLORS = ["255,0,0", "0,90,255", "0,200,0", "255,200,0", "255,255,255", "160,0,200"]
 OBSTACLE_PENALTY = 30.0
 OBSTACLE_PASS_BONUS = 1.0
@@ -93,6 +98,8 @@ class _Car:
         self.vehicle = None
         self.sensor = None
         self.profile = cp.profile_for(cid)
+        self.last_crash_xy = None   # respawn 'none': where the last crash happened
+        self.stalls = 0             # crashes in a row without getting away from that spot
         self.base_physics = None
         self.reset_stats()
 
@@ -105,7 +112,10 @@ class _Car:
         self.overtaken = 0
         self.prev_action = np.zeros(2, dtype=np.float32)
         self.side = 0          # +1 opponent ahead, -1 opponent behind, 0 unknown
+        self.order = {}        # opponent cid -> +1 ahead / -1 behind (within the overtake window)
+        self.cooldown = 0      # respawn 'none': steps left in which a new crash is not counted
         self.hit_car = False
+        self.hit_car_id = None
         self.hit_world = False
         self.hit_obstacle = False
         self.obstacle_hits = 0
@@ -129,8 +139,8 @@ class MultiCarRacing:
         if characters not in ("off", "fixed", "random"):
             raise ValueError("characters must be off, fixed or random")
         self.characters = characters
-        # a label is redrawn every step; -1 = CARLA default (one frame), so no old copies trail behind
-        self.label_life = -1.0
+        # a label is redrawn every step; keep it a bit less than one step so no old copies trail
+        self.label_life = 0.6 * delta_seconds
         self.max_steps = max_steps
         self.max_lateral = max_lateral
         self.start_gap_wp = start_gap_wp
@@ -142,6 +152,7 @@ class MultiCarRacing:
         self.camera_rotate = camera_rotate    # False = fixed north-up view (no spinning)
         self.camera_smoothing = camera_smoothing
         self._cam = None                      # smoothed camera state [x, y, z, yaw]
+        self.follow_car = None                # camera follows this car id (None = leader / all)
         self.respawn_mode = respawn_mode      # "random" (training) or "behind" (close racing)
         self.rng = np.random.default_rng(seed)
 
@@ -259,6 +270,7 @@ class MultiCarRacing:
             return     # mostly vertical push = touching the road/kerb surface, not a crash
         if other.startswith("vehicle."):
             car.hit_car = True
+            car.hit_car_id = getattr(event.other_actor, "id", None)
         elif self.obstacles.is_obstacle_actor(event.other_actor):
             car.hit_obstacle = True
         else:
@@ -315,11 +327,52 @@ class MultiCarRacing:
         for c in self.cars:
             c.vehicle.apply_control(carla.VehicleControl(brake=0.0))
             c.hit_car = c.hit_world = c.hit_obstacle = False
+            c.hit_car_id = None
         states = [self._state(c) for c in self.cars]
         for c, (xy, _, _) in zip(self.cars, states):
             c.idx = self.track.nearest_index(xy, c.idx)
         self._refresh_sides()
         return np.stack([self._obs(c, states) for c in self.cars])
+
+    def _carry_on(self, car, state, reason):
+        """respawn 'none': no teleport. The crash is counted (episode stats end here) but the
+        car stays where it is and drives on. Only a car that cannot carry on by itself (still off
+        the track or facing the wrong way after the recovery time, or stuck) is put back on the
+        track at the SAME place, like a marshal would do."""
+        idx = car.idx
+        xy = np.asarray(state[0], dtype=float)
+        # jammed: crashed again within 5 m of the last crash (e.g. pressed against an obstacle
+        # or another car), so it is not getting free by itself
+        if car.last_crash_xy is not None and float(np.hypot(*(xy - car.last_crash_xy))) < 5.0:
+            car.stalls += 1
+        else:
+            car.stalls = 0
+        car.last_crash_xy = xy.copy()
+        car.reset_stats()
+        car.idx = idx
+        car.cooldown = CRASH_COOLDOWN_STEPS
+        if reason in ("off_track", "wrong_way", "stuck") or car.stalls >= 2:
+            if car.stalls >= 2:            # marshal moves the car just past what it is stuck on
+                idx = self._free_spot_ahead(car, idx)
+                car.stalls = 0
+                car.last_crash_xy = None
+            for o in self.cars:
+                o.order.pop(car.cid, None)
+            self._teleport(car, idx)
+            tf = self._start_transform(idx)
+            return (np.array([tf.location.x, tf.location.y]), math.radians(tf.rotation.yaw), 0.0)
+        return state
+
+    def _free_spot_ahead(self, car, idx):
+        """Nearest track point ahead with no obstacle within 15 m and no car within 10 m."""
+        for _ in range(200):
+            idx = self.track._index(idx + 2)
+            if self.obstacles.near(idx, 15.0):
+                continue
+            if any(abs(self.track.progress_delta(idx, o.idx)) < 10.0 for o in self.cars if o is not car):
+                continue
+            return idx
+        return idx
 
     def _behind_index(self, car):
         """Track index 16-26 m behind the nearest other car (keeps the cars racing together)."""
@@ -346,6 +399,8 @@ class MultiCarRacing:
         idx = self._behind_index(car) if self.respawn_mode == "behind" and self.n > 1 \
             else self._free_index(car)
         idx = self._clear_of_obstacles(idx)
+        for o in self.cars:               # teleport is not a pass: forget the order with this car
+            o.order.pop(car.cid, None)
         self._teleport(car, idx)
         self._apply_character(car, new_random=True)
         car.reset_stats()
@@ -441,25 +496,40 @@ class MultiCarRacing:
             lat = self.track.lateral_offset(xy, car.idx)
             head = self.track.heading_error(yaw, car.idx)
             lat_head.append((lat, head, speed))
-            rewards[car.cid] = progress - 0.05 * abs(lat) - 0.1 * steer_change
+            # centre-line penalty only near the edge, so moving aside to pass costs nothing
+            rewards[car.cid] = progress - 0.05 * max(0.0, abs(lat) - LATERAL_FREE_M) - 0.1 * steer_change
             rewards[car.cid] += OBSTACLE_PASS_BONUS * self._count_passed(car)
 
         # 2) overtakes, collisions, termination
         for car in self.cars:
             lat, head, speed = lat_head[car.cid]
-            _, gap = self._nearest_opponent(car)
-            side = self._side(gap)
-            if side != 0:     # side by side keeps the previous order (hysteresis against jitter)
-                if gap is not None and abs(gap) < OVERTAKE_WINDOW_M and car.side == -side:
-                    if side < 0:      # opponent was ahead, is now clearly behind
-                        rewards[car.cid] += OVERTAKE_BONUS
-                        car.overtakes += 1
-                    else:
-                        rewards[car.cid] -= OVERTAKE_BONUS
-                        car.overtaken += 1
-                car.side = side
+            # Overtakes are tracked per opponent: the SAME car must go from clearly ahead to
+            # clearly behind while both keep driving. A car teleported by a respawn is removed
+            # from everyone's memory (see respawn), so a respawn never counts as a pass.
+            for o in self.cars:
+                if o is car:
+                    continue
+                gap = self.track.progress_delta(car.idx, o.idx)
+                if abs(gap) >= OVERTAKE_WINDOW_M:
+                    car.order.pop(o.cid, None)
+                    continue
+                side = self._side(gap)
+                if side == 0:     # side by side keeps the previous order (hysteresis against jitter)
+                    continue
+                prev = car.order.get(o.cid)
+                if prev == 1 and side == -1:      # o was ahead, is now clearly behind
+                    rewards[car.cid] += OVERTAKE_BONUS
+                    car.overtakes += 1
+                elif prev == -1 and side == 1:
+                    rewards[car.cid] -= OVERTAKEN_PENALTY
+                    car.overtaken += 1
+                car.order[o.cid] = side
 
             reason = ""
+            recovering = car.cooldown > 0
+            if recovering:                 # respawn 'none': still sorting itself out after a crash
+                car.cooldown -= 1
+                car.hit_car = car.hit_world = car.hit_obstacle = False
             if car.hit_obstacle:
                 rewards[car.cid] -= OBSTACLE_PENALTY
                 car.obstacle_hits += 1
@@ -467,13 +537,15 @@ class MultiCarRacing:
             elif car.hit_world:
                 rewards[car.cid] -= WALL_PENALTY
                 reason = "collision_wall"
-            elif car.hit_car:
-                rewards[car.cid] -= CAR_CONTACT_PENALTY
+            elif car.hit_car and self._at_fault(car):
+                rewards[car.cid] -= CAR_CONTACT_PENALTY      # ran into the car ahead: its fault
                 reason = "collision_car"
-            elif abs(lat) > self.max_lateral:
+            elif car.hit_car:
+                rewards[car.cid] -= FRONT_CONTACT_PENALTY    # was hit from behind: keeps racing
+            elif abs(lat) > self.max_lateral and not recovering:
                 rewards[car.cid] -= 20.0
                 reason = "off_track"
-            elif abs(head) > math.radians(90):
+            elif abs(head) > math.radians(90) and not recovering:
                 rewards[car.cid] -= 20.0
                 reason = "wrong_way"
             elif self.track.at_end(car.idx, margin=max(LOOKAHEAD_OFFSETS)):
@@ -502,13 +574,25 @@ class MultiCarRacing:
             if terminated[car.cid] or truncated[car.cid]:
                 infos[car.cid]["terminal_observation"] = obs[car.cid].copy()
                 infos[car.cid]["TimeLimit.truncated"] = bool(truncated[car.cid] and not terminated[car.cid])
-                states[car.cid] = self.respawn(car)
+                if self.respawn_mode == "none":
+                    states[car.cid] = self._carry_on(car, states[car.cid], infos[car.cid]["reason"])
+                else:
+                    states[car.cid] = self.respawn(car)
         for car in self.cars:
             car.hit_car = car.hit_world = car.hit_obstacle = False
+            car.hit_car_id = None
         if (terminated | truncated).any():
             self._refresh_sides()
             obs = np.stack([self._obs(c, states) for c in self.cars])
         return obs, rewards, terminated, truncated, infos
+
+    def _at_fault(self, car):
+        """A car-to-car contact is the fault of the car behind (the other car is ahead on track)."""
+        other = next((o for o in self.cars if o is not car and o.vehicle is not None
+                      and o.vehicle.id == car.hit_car_id), None)
+        if other is None:
+            return True
+        return self.track.progress_delta(car.idx, other.idx) > -1.0   # other ahead or level
 
     def _count_passed(self, car):
         """Obstacles this car went past since the last step without hitting them."""
@@ -530,6 +614,11 @@ class MultiCarRacing:
     def leader(self):
         return max(self.cars, key=lambda c: c.distance)
 
+    def _camera_car(self):
+        if self.follow_car is not None and 0 <= self.follow_car < self.n:
+            return self.cars[self.follow_car]
+        return self.leader()
+
     def _update_spectator(self):
         spectator = self.world.get_spectator()
         if self.camera == "track":
@@ -547,8 +636,8 @@ class MultiCarRacing:
             cy = sum(l.y for l in locs) / len(locs)
             spread = max(math.hypot(l.x - cx, l.y - cy) for l in locs)
             z = max(self.bird_height, 1.6 * spread + 20.0)
-            lead_tf = self.leader().vehicle.get_transform()
-            if z > self.bird_max_height:
+            lead_tf = self._camera_car().vehicle.get_transform()
+            if z > self.bird_max_height or self.follow_car is not None:
                 cx, cy, z = lead_tf.location.x, lead_tf.location.y, self.bird_height
             yaw = lead_tf.rotation.yaw if self.camera_rotate else -90.0
             target = np.array([cx, cy, z, yaw])
@@ -563,7 +652,7 @@ class MultiCarRacing:
             spectator.set_transform(carla.Transform(carla.Location(x=x, y=y, z=z),
                                                     carla.Rotation(pitch=-90, yaw=yaw)))
         else:
-            tf = self.leader().vehicle.get_transform()
+            tf = self._camera_car().vehicle.get_transform()
             fwd = tf.get_forward_vector()
             loc = tf.location - carla.Location(x=14 * fwd.x, y=14 * fwd.y) + carla.Location(z=7)
             spectator.set_transform(carla.Transform(loc, carla.Rotation(pitch=-20, yaw=tf.rotation.yaw)))

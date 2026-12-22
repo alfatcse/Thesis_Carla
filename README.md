@@ -132,3 +132,13 @@ car 0 Rocket, 1 Grip, 2 Balanced, 3 Heavy, 4 Sprinter, 5 Cruiser.
 python train_marl.py --track-csv tracks\circuit_centerline.csv --cars 6 --obstacles 8 --characters random --run-name race_6cars_char --resume runs\race_6cars_obs\final_model.zip --timesteps 2000000
 python evaluate_marl.py runs\race_6cars_char\final_model.zip --track-csv tracks\circuit_centerline.csv --cars 6 --obstacles 8 --camera bird --height 35 --max-height 50 --realtime
 ```
+
+### Overtaking rewards (v2)
+The first characters model never overtook: the centre-line penalty kept cars in the middle and
+every car contact ended the episode for both cars. Now: no centre-line penalty within 4 m of the
+centre, overtaking +15 (being overtaken -5), and in a contact only the car behind is at fault
+(-20, episode ends); the car hit from behind gets -2 and keeps racing. Continue training with a
+lower learning rate for stability:
+```powershell
+python train_marl.py --track-csv tracks\circuit_centerline.csv --cars 6 --obstacles 24 --characters random --run-name race_overtake --resume runs\race_6cars_obs24\final_model.zip --timesteps 5000000 --lr 1e-4
+```

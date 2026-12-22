@@ -70,6 +70,8 @@ def main():
                    help="TrackGenerator1 location in metres (custom track only)")
     p.add_argument("--max-lateral", type=float, default=None,
                    help="metres from the centre line that count as off-track (default 6, custom track 7)")
+    p.add_argument("--lr", type=float, default=3e-4,
+                   help="learning rate (lower, e.g. 1e-4, when approx_kl / clip_fraction get large)")
     p.add_argument("--characters", choices=["off", "fixed", "random"], default="off",
                    help="different cars: 'random' = new top speed/power/grip/mass every episode "
                         "(recommended for training), 'fixed' = car i always the same character")
@@ -98,7 +100,8 @@ def main():
             saved = old.observation_space.shape[0]
             new_dim = env.observation_space.shape[0]
             if saved == new_dim:
-                model = PPO.load(args.resume, env=env, tensorboard_log="runs")
+                model = PPO.load(args.resume, env=env, tensorboard_log="runs",
+                                 custom_objects={"learning_rate": args.lr, "lr_schedule": lambda _: args.lr})
             elif saved < new_dim:
                 # e.g. a 30-value model (no obstacle sensing) continues with obstacles (39 values):
                 # same network, the new inputs start with zero weights, so it drives exactly as
@@ -106,7 +109,7 @@ def main():
                 print(f"Expanding {args.resume}: {saved} -> {new_dim} observation values "
                       f"(new inputs start with zero weight)")
                 model = PPO("MlpPolicy", env, n_steps=old.n_steps, batch_size=old.batch_size,
-                            n_epochs=old.n_epochs, learning_rate=3e-4, gamma=old.gamma,
+                            n_epochs=old.n_epochs, learning_rate=args.lr, gamma=old.gamma,
                             gae_lambda=old.gae_lambda, clip_range=0.2, ent_coef=old.ent_coef,
                             policy_kwargs=old.policy_kwargs, tensorboard_log="runs",
                             device="cpu", verbose=1)
@@ -120,7 +123,7 @@ def main():
             model = PPO(
                 "MlpPolicy", env,
                 n_steps=2048 // args.cars, batch_size=256, n_epochs=10,
-                learning_rate=3e-4, gamma=0.99, gae_lambda=0.95,
+                learning_rate=args.lr, gamma=0.99, gae_lambda=0.95,
                 clip_range=0.2, ent_coef=0.005,
                 policy_kwargs=dict(net_arch=[256, 256]),
                 tensorboard_log="runs", device="cpu", verbose=1,
@@ -128,8 +131,11 @@ def main():
         checkpoint = CheckpointCallback(save_freq=max(1, 100_000 // args.cars),
                                         save_path=os.path.join(log_dir, "checkpoints"),
                                         name_prefix="marl_racing")
-        model.learn(total_timesteps=args.timesteps, callback=checkpoint,
-                    tb_log_name=args.run_name, reset_num_timesteps=args.resume is None)
+        try:
+            model.learn(total_timesteps=args.timesteps, callback=checkpoint,
+                        tb_log_name=args.run_name, reset_num_timesteps=args.resume is None)
+        except KeyboardInterrupt:
+            print("\nCtrl+C: training stopped early, saving the current model ...")
         model.save(os.path.join(log_dir, "final_model"))
         print(f"Saved model to {log_dir}/final_model.zip")
     finally:

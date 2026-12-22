@@ -1,8 +1,9 @@
 r"""
 evaluate_marl.py - Watch the trained cars race each other for a fixed time.
 
-Crashed cars are respawned automatically just behind the other car (--respawn behind),
-so the race keeps going for the whole duration and the cars stay together.
+After a crash a car drives on from where it is (--respawn none, default); the crash is counted.
+A car off the track or stuck is put back on the track at the same place. --respawn behind/random
+teleport crashed cars instead (as in training).
 Camera views (--camera):
     chase  follows the leading car from behind (default)
     bird   looks straight down on both cars (fixed north-up, smooth); zooms out when they
@@ -39,11 +40,15 @@ def main():
     p.add_argument("--spawn-index", type=int, default=0)
     p.add_argument("--realtime", action="store_true", help="slow down to real time for watching")
     p.add_argument("--camera", choices=["chase", "bird", "track"], default="chase")
+    p.add_argument("--follow", type=int, default=None,
+                   help="camera follows this car (0..cars-1) instead of the leader, e.g. --follow 1")
     p.add_argument("--height", type=float, default=60.0, help="minimum bird-view height in metres")
     p.add_argument("--max-height", type=float, default=120.0, help="maximum bird-view height")
     p.add_argument("--rotate", action="store_true", help="bird view turns with the leading car")
-    p.add_argument("--respawn", choices=["behind", "random"], default="behind",
-                   help="where a crashed car comes back: behind the other car, or anywhere")
+    p.add_argument("--respawn", choices=["none", "behind", "random"], default="none",
+                   help="after a crash: 'none' = no teleport, the car drives on from where it is "
+                        "(only put back on the track at the same place if it is off track or stuck); "
+                        "'behind' = teleport behind the leader; 'random' = teleport anywhere")
     p.add_argument("--obstacles", type=int, default=0, help="number of obstacles on the track")
     p.add_argument("--track-csv", default=None,
                    help="race on a custom track (e.g. tracks/circuit_centerline.csv in the RaceTrack level) "
@@ -52,8 +57,8 @@ def main():
                    help="TrackGenerator1 location in metres (custom track only)")
     p.add_argument("--max-lateral", type=float, default=None,
                    help="metres from the centre line that count as off-track (default 6, custom track 7)")
-    p.add_argument("--label-life", type=float, default=-1.0,
-                   help="seconds a CAR label stays visible (-1 = one frame; try 0.03 if labels flicker)")
+    p.add_argument("--label-life", type=float, default=0.03,
+                   help="seconds a CAR label stays visible (raise to 0.05 if labels flicker, lower if doubled)")
     p.add_argument("--characters", choices=["fixed", "random"], default="fixed",
                    help="for models trained with characters: 'fixed' = car 0 Rocket, car 1 Grip, ... "
                         "(see car_profiles.py), 'random' = new random car after every crash")
@@ -77,6 +82,7 @@ def main():
                           obstacle_obs=obstacle_obs, obstacle_shuffle_every=args.shuffle_every,
                           characters=args.characters if char_obs else "off")
     race.label_life = args.label_life
+    race.follow_car = args.follow
     if args.obstacles > 0 and not obstacle_obs:
         print("         obstacles were not placed; train a model with --obstacle-obs / --obstacles first.")
     n_steps = int(args.seconds / 0.05)
@@ -99,7 +105,8 @@ def main():
                     total[i]["obstacle_hits"] += info["obstacle_hits"]
                     total[i]["obstacles_passed"] += info["obstacles_passed"]
                     print(f"  t={step * 0.05:6.1f}s car {i} episode ended: {info['reason']} "
-                          f"after {info['distance']:.0f} m -> respawned ({args.respawn})")
+                          f"after {info['distance']:.0f} m -> "
+                          + ("drives on" if args.respawn == "none" else f"respawned ({args.respawn})"))
             if step % 200 == 0:   # every 10 simulated seconds
                 standing = " | ".join(
                     f"car {i}: {total[i]['distance'] + dist_now[i]:7.0f} m, "
